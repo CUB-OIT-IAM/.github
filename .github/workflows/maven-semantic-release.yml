@@ -12,6 +12,11 @@ on:
         type: boolean
         required: false
         default: false
+      create-snapshot-branch:
+        description: Push a next-SNAPSHOT branch for a manually opened PR; automatic PR mode takes precedence.
+        type: boolean
+        required: false
+        default: false
       spring-application-json:
         description: Optional application-specific Spring settings for release verification.
         type: string
@@ -122,26 +127,27 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
           CREATE_SNAPSHOT_PR: ${{ inputs.create-snapshot-pr }}
+          CREATE_SNAPSHOT_BRANCH: ${{ inputs.create-snapshot-branch }}
         shell: bash
         run: |
           set -euo pipefail
           {
             printf 'Published Maven release: `%s`\n\n' "$RELEASE_VERSION"
             printf 'Next development version: `%s`\n\n' "$SNAPSHOT_VERSION"
-            if [[ "$CREATE_SNAPSHOT_PR" != true ]]; then
+            if [[ "$CREATE_SNAPSHOT_PR" != true && "$CREATE_SNAPSHOT_BRANCH" != true ]]; then
               printf 'Automatic SNAPSHOT PR creation is disabled. If main has not already advanced, open a version-only PR updating the complete reactor with:\n\n'
               printf '```bash\n./mvnw --batch-mode --no-transfer-progress org.codehaus.mojo:versions-maven-plugin:2.19.1:set -DnewVersion=%s -DprocessAllModules=true -DgenerateBackupPoms=false\n```\n' "$SNAPSHOT_VERSION"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check out current main for the next development version
-        if: inputs.create-snapshot-pr && steps.release.outputs.version != ''
+        if: (inputs.create-snapshot-branch || inputs.create-snapshot-pr) && steps.release.outputs.version != ''
         uses: actions/checkout@v7
         with:
           ref: main
 
       - name: Check whether main needs the next development version
-        if: inputs.create-snapshot-pr && steps.release.outputs.version != ''
+        if: (inputs.create-snapshot-branch || inputs.create-snapshot-pr) && steps.release.outputs.version != ''
         id: snapshot-update
         env:
           SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
@@ -163,7 +169,7 @@ jobs:
           JS
 
       - name: Advance all reactor POMs
-        if: inputs.create-snapshot-pr && steps.snapshot-update.outputs.required == 'true'
+        if: (inputs.create-snapshot-branch || inputs.create-snapshot-pr) && steps.snapshot-update.outputs.required == 'true'
         env:
           SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
         run: >-
@@ -172,6 +178,28 @@ jobs:
           -DnewVersion="$SNAPSHOT_VERSION" -DprocessAllModules=true
           -DgenerateBackupPoms=false
 
+      - name: Push the next-SNAPSHOT branch for a manual PR
+        if: inputs.create-snapshot-branch && !inputs.create-snapshot-pr && steps.snapshot-update.outputs.required == 'true'
+        env:
+          SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
+          SNAPSHOT_BRANCH: automation/next-snapshot-${{ steps.snapshot.outputs.version }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --create "$SNAPSHOT_BRANCH"
+          git ls-files -z -- 'pom.xml' '*/pom.xml' | xargs -0 git add --
+          git commit -m "chore: advance to $SNAPSHOT_VERSION"
+          # Each version gets its own branch. A normal push refuses to replace
+          # an existing branch containing different commits.
+          git push origin "HEAD:refs/heads/$SNAPSHOT_BRANCH"
+          {
+            printf '\nPushed next-SNAPSHOT branch: `%s`\n\n' "$SNAPSHOT_BRANCH"
+            printf '[Open the version-only PR](%s/compare/main...%s?expand=1)\n' "$REPOSITORY_URL" "$SNAPSHOT_BRANCH"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Open or update the next-SNAPSHOT pull request
         if: inputs.create-snapshot-pr && steps.snapshot-update.outputs.required == 'true'
         id: snapshot-pr
@@ -179,7 +207,7 @@ jobs:
         with:
           token: ${{ github.token }}
           base: main
-          branch: automation/next-snapshot
+          branch: automation/next-snapshot-${{ steps.snapshot.outputs.version }}
           commit-message: 'chore: advance to ${{ steps.snapshot.outputs.version }}'
           title: 'chore: advance to ${{ steps.snapshot.outputs.version }}'
           body: |
