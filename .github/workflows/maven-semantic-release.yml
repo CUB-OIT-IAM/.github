@@ -1,40 +1,192 @@
 name: Maven Semantic Release
+
 on:
   workflow_call:
     inputs:
       java-version:
-        required: falsetype: string
-        default: '21'maven-args:
-        required: falsetype: string
-        default: ''jobs:
+        type: string
+        required: false
+        default: '21'
+      create-snapshot-pr:
+        description: Create the next-SNAPSHOT PR only when organization policy permits it.
+        type: boolean
+        required: false
+        default: false
+      spring-application-json:
+        description: Optional application-specific Spring settings for release verification.
+        type: string
+        required: false
+        default: '{}'
+    outputs:
+      release-version:
+        description: Published version, or empty when no release was required.
+        value: ${{ jobs.release.outputs.release-version }}
+      next-snapshot-version:
+        description: Next patch-SNAPSHOT version after a successful release.
+        value: ${{ jobs.release.outputs.next-snapshot-version }}
+      snapshot-pr-url:
+        description: Next-SNAPSHOT PR URL when automatic PR creation is enabled.
+        value: ${{ jobs.release.outputs.snapshot-pr-url }}
+
+concurrency:
+  group: maven-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
   release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
+      pull-requests: write
+    outputs:
+      release-version: ${{ steps.release.outputs.version }}
+      next-snapshot-version: ${{ steps.snapshot.outputs.version }}
+      snapshot-pr-url: ${{ steps.snapshot-pr.outputs.pull-request-url }}
+    env:
+      CI_TEST_LOG_LEVEL: INFO
+      CI_TEST_DEBUG: 'false'
+      CI_TEST_SHOW_SQL: 'false'
+      SPRING_APPLICATION_JSON: ${{ inputs.spring-application-json }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Check out complete release history
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Set up Java & GitHub Packages Auth
-        uses: actions/setup-java@v4
+
+      - name: Require caller release configuration and Maven Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x ./mvnw
+          test -f .releaserc.json
+
+      - name: Set up Java and Maven publishing credentials
+        uses: actions/setup-java@v6
         with:
+          distribution: temurin
           java-version: ${{ inputs.java-version }}
-          distribution: 'temurin'server-id: github
+          cache: maven
+          server-id: github
           server-username: GITHUB_ACTOR
           server-password: GITHUB_TOKEN
 
-      - name: Set up Node.js
+      - name: Set up release tooling runtime
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-      - name: Run semantic-release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          node-version: '24'
+
+      - name: Install release tooling outside the Maven project
+        shell: bash
         run: |
-          npx -p semantic-release -p @semantic-release/exec semantic-release \
-            --branches main \
-            --plugins "@semantic-release/commit-analyzer,@semantic-release/release-notes-generator,@semantic-release/exec,@semantic-release/github" \
-            --prepare-cmd "mvn versions:set -DnewVersion=\${nextRelease.version} -DgenerateBackupPoms=false ${{ inputs.maven-args }}" \
-            --publish-cmd "mvn deploy -DskipTests ${{ inputs.maven-args }}"
+          set -euo pipefail
+          release_tools="$RUNNER_TEMP/semantic-release"
+          npm install --prefix "$release_tools" --no-audit --no-fund --ignore-scripts \
+            semantic-release@25.0.2 @semantic-release/exec@7.1.0 \
+            conventional-changelog-conventionalcommits@9.1.0
+          echo "RELEASE_TOOLS=$release_tools" >> "$GITHUB_ENV"
+
+      # The caller's .releaserc.json defines tag format, commit rules, Wrapper
+      # verification/deployment commands, and a successCmd that writes version
+      # to GITHUB_OUTPUT. Do not override its plugins with CLI arguments.
+      - name: Calculate, verify, and publish release
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: '"$RELEASE_TOOLS/node_modules/.bin/semantic-release"'
+
+      - name: Calculate the next development version
+        if: steps.release.outputs.version != ''
+        id: snapshot
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const {appendFileSync} = require('node:fs');
+          const {createRequire} = require('node:module');
+          const releaseRequire = createRequire(`${process.env.RELEASE_TOOLS}/node_modules/semantic-release/package.json`);
+          const semver = releaseRequire('semver');
+          const releaseVersion = process.env.RELEASE_VERSION;
+          assert(semver.valid(releaseVersion) === releaseVersion && !semver.prerelease(releaseVersion), 'Expected a stable release version');
+          const nextVersion = `${semver.inc(releaseVersion, 'patch')}-SNAPSHOT`;
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${nextVersion}\n`);
+          JS
+
+      - name: Report the published and next development versions
+        if: steps.release.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
+          CREATE_SNAPSHOT_PR: ${{ inputs.create-snapshot-pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf 'Published Maven release: `%s`\n\n' "$RELEASE_VERSION"
+            printf 'Next development version: `%s`\n\n' "$SNAPSHOT_VERSION"
+            if [[ "$CREATE_SNAPSHOT_PR" != true ]]; then
+              printf 'Automatic SNAPSHOT PR creation is disabled. If main has not already advanced, open a version-only PR updating the complete reactor with:\n\n'
+              printf '```bash\n./mvnw --batch-mode --no-transfer-progress org.codehaus.mojo:versions-maven-plugin:2.19.1:set -DnewVersion=%s -DprocessAllModules=true -DgenerateBackupPoms=false\n```\n' "$SNAPSHOT_VERSION"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out current main for the next development version
+        if: inputs.create-snapshot-pr && steps.release.outputs.version != ''
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Check whether main needs the next development version
+        if: inputs.create-snapshot-pr && steps.release.outputs.version != ''
+        id: snapshot-update
+        env:
+          SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_version="$(./mvnw --batch-mode --no-transfer-progress -q -Dorg.slf4j.simpleLogger.defaultLogLevel=error help:evaluate -Dexpression=project.version -DforceStdout)"
+          CURRENT_VERSION="$current_version" node <<'JS'
+          const assert = require('node:assert/strict');
+          const {appendFileSync} = require('node:fs');
+          const {createRequire} = require('node:module');
+          const releaseRequire = createRequire(`${process.env.RELEASE_TOOLS}/node_modules/semantic-release/package.json`);
+          const semver = releaseRequire('semver');
+          const currentVersion = process.env.CURRENT_VERSION;
+          assert(/^\d+\.\d+\.\d+-SNAPSHOT$/.test(currentVersion), 'Expected a development X.Y.Z-SNAPSHOT version on main');
+          const currentBase = currentVersion.replace(/-SNAPSHOT$/, '');
+          const nextBase = process.env.SNAPSHOT_VERSION.replace(/-SNAPSHOT$/, '');
+          if (semver.lt(currentBase, nextBase)) appendFileSync(process.env.GITHUB_OUTPUT, 'required=true\n');
+          JS
+
+      - name: Advance all reactor POMs
+        if: inputs.create-snapshot-pr && steps.snapshot-update.outputs.required == 'true'
+        env:
+          SNAPSHOT_VERSION: ${{ steps.snapshot.outputs.version }}
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress
+          org.codehaus.mojo:versions-maven-plugin:2.19.1:set
+          -DnewVersion="$SNAPSHOT_VERSION" -DprocessAllModules=true
+          -DgenerateBackupPoms=false
+
+      - name: Open or update the next-SNAPSHOT pull request
+        if: inputs.create-snapshot-pr && steps.snapshot-update.outputs.required == 'true'
+        id: snapshot-pr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ github.token }}
+          base: main
+          branch: automation/next-snapshot
+          commit-message: 'chore: advance to ${{ steps.snapshot.outputs.version }}'
+          title: 'chore: advance to ${{ steps.snapshot.outputs.version }}'
+          body: |
+            Release `${{ steps.release.outputs.version }}` was published successfully.
+
+            Advance the complete Maven reactor to `${{ steps.snapshot.outputs.version }}`.
+            Merge this PR before starting the next feature branch. This `chore:` change does not trigger another release.
+          add-paths: |
+            pom.xml
+            **/pom.xml
