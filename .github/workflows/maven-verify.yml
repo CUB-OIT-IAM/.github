@@ -1,0 +1,40 @@
+name: Maven Verify
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: Temurin JDK version used to run Maven.
+        type: string
+        required: false
+        default: '21'
+      working-directory:
+        description: Project directory containing pom.xml and an executable Maven Wrapper.
+        type: string
+        required: false
+        default: '.'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+          cache-dependency-path: ${{ inputs.working-directory }}/**/pom.xml
+
+      - name: Verify Maven build
+        run: ./mvnw -q -B --no-transfer-progress -Dorg.slf4j.simpleLogger.defaultLogLevel=error verify
