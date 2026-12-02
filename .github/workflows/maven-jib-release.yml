@@ -1,0 +1,128 @@
+name: Maven Jib Release Image
+on:
+  workflow_call:
+    inputs:
+      image-repository:
+        description: GHCR application image repository without tag or digest.
+        type: string
+        required: true
+      tag:
+        description: Existing stable vX.Y.Z Git tag.
+        type: string
+        required: true
+      sha:
+        description: Expected tagged commit SHA, if supplied by release orchestration.
+        type: string
+        required: false
+        default: ''
+      java-version:
+        description: Temurin JDK version.
+        type: string
+        required: false
+        default: '21'
+      verify:
+        description: Verify Maven before publishing; disable only when the commit was already verified.
+        type: boolean
+        required: false
+        default: true
+    outputs:
+      image:
+        description: Published release image tag and digest.
+        value: ${{ jobs.publish.outputs.image }}
+permissions:
+  contents: read
+  packages: write
+env:
+  IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+concurrency:
+  group: release-image-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+      - name: Set up Java and GHCR credentials
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+          server-id: ghcr.io
+      - name: Validate release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.sha || '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Release tags must use vX.Y.Z.' >&2
+            exit 1
+          fi
+          if [[ -n "${EXPECTED_SHA}" && "$(git rev-parse HEAD)" != "${EXPECTED_SHA}" ]]; then
+            echo 'Release tag does not point to the commit selected by semantic release.' >&2
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo 'Release tag must point to a commit on main.' >&2
+            exit 1
+          }
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Refuse to overwrite a published release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          inspect_error="$(mktemp "${RUNNER_TEMP}/ghcr-inspect.XXXXXX")"
+          trap 'rm -f "${inspect_error}"' EXIT
+          if existing_digest="$(docker buildx imagetools inspect \
+            "${IMAGE_REPOSITORY}:${RELEASE_TAG}" --format '{{.Manifest.Digest}}' \
+            2>"${inspect_error}")"; then
+            printf 'Release image %s:%s already exists at %s; refusing to overwrite it.\n' \
+              "${IMAGE_REPOSITORY}" "${RELEASE_TAG}" "${existing_digest}" >&2
+            exit 1
+          fi
+          if ! grep -Fq "${IMAGE_REPOSITORY}:${RELEASE_TAG}: not found" "${inspect_error}" \
+              && ! grep -Fq 'manifest unknown' "${inspect_error}"; then
+            cat "${inspect_error}" >&2
+            exit 1
+          fi
+      - name: Verify Maven build
+        if: inputs.verify
+        run: ./mvnw -q -B --no-transfer-progress -Dorg.slf4j.simpleLogger.defaultLogLevel=error verify
+      - name: Publish tagged image with Jib
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ./mvnw -q -B --no-transfer-progress \
+            -Dorg.slf4j.simpleLogger.defaultLogLevel=error \
+            -Djib.to.image="${IMAGE_REPOSITORY}:${RELEASE_TAG}" \
+            compile jib:build
+          published_digest="$(cat target/jib-image.digest)"
+          registry_digest="$(docker buildx imagetools inspect \
+            "${IMAGE_REPOSITORY}:${RELEASE_TAG}" --format '{{.Manifest.Digest}}')"
+          if [[ "${registry_digest}" != "${published_digest}" ]]; then
+            printf 'Release tag points to %s, but Jib published %s.\n' \
+              "${registry_digest}" "${published_digest}" >&2
+            exit 1
+          fi
+          printf 'Published %s:%s@%s\n' "${IMAGE_REPOSITORY}" "${RELEASE_TAG}" \
+            "${published_digest}"
+          printf 'image=%s:%s@%s\n' "${IMAGE_REPOSITORY}" "${RELEASE_TAG}" "${published_digest}" >> "${GITHUB_OUTPUT}"
+        id: publish
+    outputs:
+      image: ${{ steps.publish.outputs.image }}

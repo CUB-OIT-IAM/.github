@@ -1,0 +1,338 @@
+name: Maven OpenShift CronJob Deploy
+on:
+  workflow_call:
+    inputs:
+      image-repository:
+        description: GHCR application image repository without tag or digest.
+        type: string
+        required: true
+      application-name:
+        description: CronJob/container name and prefix of generated JKube resource filenames.
+        type: string
+        required: true
+      namespace:
+        description: Explicit target OpenShift namespace.
+        type: string
+        required: true
+      environment:
+        description: 'GitHub environment and Maven environment profile: dev, test, or prod.'
+        type: string
+        required: false
+        default: dev
+      image-tag:
+        description: Existing GHCR image tag for manual promotion.
+        type: string
+        required: false
+        default: ''
+      refresh-manifests:
+        description: Regenerate resources instead of promoting only the image.
+        type: boolean
+        required: false
+        default: false
+      java-version:
+        description: Temurin JDK version.
+        type: string
+        required: false
+        default: '21'
+      runner-group:
+        description: Organization runner group with target-namespace deployment access.
+        type: string
+        required: false
+        default: iam-openshift-deploy
+      image-pull-secret:
+        description: Persistent GHCR image-pull Secret in the target namespace.
+        type: string
+        required: false
+        default: ucb-iamadmin-imagepull
+      external-secrets:
+        description: Apply the application SecretStore and ExternalSecret and wait for readiness.
+        type: boolean
+        required: false
+        default: true
+    outputs:
+      image:
+        description: Deployed image tag and immutable digest.
+        value: ${{ jobs.prepare_image.outputs.image }}
+permissions:
+  contents: read
+env:
+  IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+  DEPLOY_ENV: ${{ inputs.environment }}
+  TARGET_NAMESPACE: ${{ inputs.namespace }}
+  APPLICATION_NAME: ${{ inputs.application-name }}
+  IMAGE_PULL_SECRET: ${{ inputs.image-pull-secret }}
+concurrency:
+  group: openshift-${{ inputs.namespace }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/maven-verify.yml
+    with:
+      java-version: ${{ inputs.java-version }}
+  prepare_image:
+    needs: verify
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Validate deployment inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE_REPOSITORY}" =~ ^ghcr\.io/[a-z0-9][a-z0-9._/-]*$ ]]; then
+            echo 'image-repository must be a lowercase GHCR repository without a tag or digest.' >&2
+            exit 1
+          fi
+          for resource_name in "${APPLICATION_NAME}" "${TARGET_NAMESPACE}" "${IMAGE_PULL_SECRET}"; do
+            if [[ ! "${resource_name}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#resource_name} -gt 63 ]]; then
+              echo 'Application, namespace, and image-pull Secret names must be DNS labels of at most 63 characters.' >&2
+              exit 1
+            fi
+          done
+          case "${DEPLOY_ENV}" in
+            dev|test|prod) ;;
+            *) echo 'environment must be dev, test, or prod.' >&2; exit 1 ;;
+          esac
+          if [[ "${GITHUB_EVENT_NAME}" != push && "${GITHUB_EVENT_NAME}" != workflow_dispatch ]]; then
+            echo 'Deployments must be called from push or workflow_dispatch events.' >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == push && "${DEPLOY_ENV}" != dev ]]; then
+            echo 'Automatic branch deployments must target dev.' >&2
+            exit 1
+          fi
+      - name: Check out source
+        if: github.event_name == 'push'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Set up Java and GHCR credentials
+        if: github.event_name == 'push'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+          server-id: ghcr.io
+      - name: Select image tag
+        id: tag
+        shell: bash
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          IMAGE_TAG_INPUT: ${{ inputs.image-tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            if [[ ! "${IMAGE_TAG_INPUT}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo 'Enter an existing GHCR image tag.' >&2
+              exit 1
+            fi
+            if [[ "${DEPLOY_ENV}" == prod \
+                && ( "${GITHUB_REF}" != refs/heads/main \
+                  || ! "${IMAGE_TAG_INPUT}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then
+              echo 'Prod deployment requires main and a vX.Y.Z release image tag.' >&2
+              exit 1
+            fi
+            image_tag="${IMAGE_TAG_INPUT}"
+          else
+            project_version="$(./mvnw -q -B --no-transfer-progress \
+              -Dorg.slf4j.simpleLogger.defaultLogLevel=error \
+              help:evaluate -Dexpression=project.version -DforceStdout)"
+            if [[ "${GITHUB_REF_NAME}" != main && "${project_version}" != *-SNAPSHOT ]]; then
+              echo 'Feature branches must use a SNAPSHOT Maven version.' >&2
+              exit 1
+            fi
+            branch_tag="$(printf '%s' "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' \
+              | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/[.-]+$//' | cut -c1-80)"
+            image_tag="${branch_tag}-${project_version}"
+            if [[ -z "${branch_tag}" || ${#image_tag} -gt 128 ]]; then
+              echo 'Branch name and Maven version do not form a valid image tag.' >&2
+              exit 1
+            fi
+          fi
+          echo "tag=${image_tag}" >> "${GITHUB_OUTPUT}"
+      - name: Publish snapshot image with Jib
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          ./mvnw -q -B --no-transfer-progress \
+            -Dorg.slf4j.simpleLogger.defaultLogLevel=error \
+            -Djib.to.image="${IMAGE_REPOSITORY}:${IMAGE_TAG}" \
+            compile jib:build
+      - name: Log in to GHCR for existing image
+        if: github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Resolve published image digest
+        id: image
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            image_digest="$(docker buildx imagetools inspect \
+              "${IMAGE_REPOSITORY}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
+          else
+            image_digest="$(cat target/jib-image.digest)"
+          fi
+          if [[ ! "${image_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image digest: ${image_digest}" >&2
+            exit 1
+          fi
+          echo "image=${IMAGE_REPOSITORY}:${IMAGE_TAG}@${image_digest}" >> "${GITHUB_OUTPUT}"
+  deploy:
+    needs: prepare_image
+    if: ${{ !cancelled() && needs.prepare_image.result == 'success' }}
+    runs-on:
+      group: ${{ inputs.runner-group }}
+      labels:
+        - self-hosted
+        - linux
+        - openshift-deploy
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 90
+    env:
+      IMAGE_REFERENCE: ${{ needs.prepare_image.outputs.image }}
+      IMAGE_TAG: ${{ inputs.image-tag }}
+      USE_EXTERNAL_SECRETS: ${{ inputs.external-secrets }}
+    steps:
+      - name: Inspect target
+        id: target
+        shell: bash
+        env:
+          REFRESH_MANIFESTS: ${{ inputs.refresh-manifests }}
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/token
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          namespace="${TARGET_NAMESPACE}"
+          pull_secret_type="$(oc -n "${namespace}" get secret "${IMAGE_PULL_SECRET}" \
+            -o jsonpath='{.type}' 2>/dev/null || true)"
+          if [[ "${pull_secret_type}" != kubernetes.io/dockerconfigjson ]]; then
+            printf 'GHCR pull Secret %s is missing or invalid in %s\n' \
+              "${IMAGE_PULL_SECRET}" "${namespace}" >&2
+            exit 1
+          fi
+
+          source_ref="${GITHUB_REF}"
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch \
+              && "${IMAGE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            source_ref="${IMAGE_TAG}"
+          fi
+          echo "source_ref=${source_ref}" >> "${GITHUB_OUTPUT}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == push || "${REFRESH_MANIFESTS}" == true ]]; then
+            echo 'needs_source=true' >> "${GITHUB_OUTPUT}"
+          else
+            existing_cronjob="$(oc -n "${namespace}" get cronjob "${APPLICATION_NAME}" \
+              --ignore-not-found -o name)"
+            if [[ -n "${existing_cronjob}" ]]; then
+              echo 'needs_source=false' >> "${GITHUB_OUTPUT}"
+            else
+              echo 'CronJob does not exist; generating resources for the first deployment.'
+              echo 'needs_source=true' >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+      - name: Check out source
+        if: steps.target.outputs.needs_source == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.target.outputs.source_ref }}
+      - name: Set up Java
+        if: steps.target.outputs.needs_source == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+      - name: Apply JKube resources
+        if: steps.target.outputs.needs_source == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/token
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          namespace="${TARGET_NAMESPACE}"
+
+          required_resources=(cronjobs.batch serviceaccounts configmaps)
+          if [[ "${USE_EXTERNAL_SECRETS}" == true ]]; then
+            required_resources+=(secretstores.external-secrets.io externalsecrets.external-secrets.io)
+          fi
+          for resource in "${required_resources[@]}"; do
+            if ! oc auth can-i create "${resource}" -n "${namespace}" --quiet; then
+              printf 'Runner service account cannot create %s in %s\n' "${resource}" "${namespace}" >&2
+              exit 1
+            fi
+          done
+          pull_secret_type="$(oc -n "${namespace}" get secret "${IMAGE_PULL_SECRET}" \
+            -o jsonpath='{.type}' 2>/dev/null || true)"
+          if [[ "${pull_secret_type}" != kubernetes.io/dockerconfigjson ]]; then
+            printf 'GHCR pull Secret %s is missing or invalid in %s\n' \
+              "${IMAGE_PULL_SECRET}" "${namespace}" >&2
+            exit 1
+          fi
+
+          printf 'Generating JKube manifests for %s in %s\n' "${APPLICATION_NAME}" "${namespace}"
+          ./mvnw -q -B --no-transfer-progress -P"${DEPLOY_ENV},openshift" -DskipTests \
+            -Dorg.slf4j.simpleLogger.defaultLogLevel=error \
+            -Ddeploy.image="${IMAGE_REFERENCE}" -Djkube.namespace="${namespace}" package oc:resource
+
+          printf 'JKube manifest generation completed. Applying resources to %s\n' "${namespace}"
+          resources=target/classes/META-INF/jkube/openshift
+          if [[ "${USE_EXTERNAL_SECRETS}" == true ]]; then
+            oc -n "${namespace}" apply -f "${resources}/${APPLICATION_NAME}-secretstore-cr.yml"
+            if ! oc -n "${namespace}" wait --for=condition=Ready --timeout=180s \
+              "secretstore/${APPLICATION_NAME}-secretstore"; then
+              oc -n "${namespace}" describe secretstore "${APPLICATION_NAME}-secretstore"
+              exit 1
+            fi
+
+            oc -n "${namespace}" apply -f "${resources}/${APPLICATION_NAME}-externalsecret-cr.yml"
+            if ! oc -n "${namespace}" wait --for=condition=Ready --timeout=180s \
+              "externalsecret/${APPLICATION_NAME}-externalsecret"; then
+              oc -n "${namespace}" describe externalsecret "${APPLICATION_NAME}-externalsecret"
+              exit 1
+            fi
+          fi
+
+          oc -n "${namespace}" apply -f "${resources}/${APPLICATION_NAME}-serviceaccount.yml"
+          oc -n "${namespace}" apply -f "${resources}/${APPLICATION_NAME}-configmap.yml"
+          oc -n "${namespace}" apply -f "${resources}/${APPLICATION_NAME}-cronjob.yml"
+          actual_image="$(oc -n "${namespace}" get cronjob "${APPLICATION_NAME}" \
+            -o jsonpath='{.spec.jobTemplate.spec.template.spec.containers[0].image}')"
+          if [[ "${actual_image}" != "${IMAGE_REFERENCE}" ]]; then
+            printf 'Expected CronJob image %s, found %s\n' "${IMAGE_REFERENCE}" "${actual_image}" >&2
+            exit 1
+          fi
+          printf 'Deployed %s to %s\n' "${actual_image}" "${namespace}"
+      - name: Promote existing image
+        if: steps.target.outputs.needs_source == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          namespace="${TARGET_NAMESPACE}"
+          patch_payload="$(printf '{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"%s"}],"containers":[{"name":"%s","image":"%s","env":[{"name":"APP_ENV","value":"%s"}]}]}}}}}}' \
+            "${IMAGE_PULL_SECRET}" "${APPLICATION_NAME}" "${IMAGE_REFERENCE}" "${DEPLOY_ENV}")"
+          oc -n "${namespace}" patch cronjob "${APPLICATION_NAME}" \
+            --type=strategic -p "${patch_payload}"
+          actual_image="$(oc -n "${namespace}" get cronjob "${APPLICATION_NAME}" \
+            -o jsonpath='{.spec.jobTemplate.spec.template.spec.containers[0].image}')"
+          if [[ "${actual_image}" != "${IMAGE_REFERENCE}" ]]; then
+            printf 'Expected CronJob image %s, found %s\n' "${IMAGE_REFERENCE}" "${actual_image}" >&2
+            exit 1
+          fi
+          printf 'Promoted %s to %s\n' "${actual_image}" "${namespace}"
