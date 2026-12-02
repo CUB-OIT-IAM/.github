@@ -1,0 +1,43 @@
+name: Maven CI and Image Release
+on:
+  workflow_call:
+    inputs:
+      image-repository:
+        description: GHCR application image repository without a tag or digest.
+        type: string
+        required: true
+      java-version:
+        description: Temurin JDK version.
+        type: string
+        required: false
+        default: '21'
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: ./.github/workflows/maven-verify.yml
+    with:
+      java-version: ${{ inputs.java-version }}
+  release:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/maven-semantic-release.yml
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: write
+    with:
+      java-version: ${{ inputs.java-version }}
+  publish_release_image:
+    needs: release
+    if: needs.release.outputs.release-version != ''
+    uses: ./.github/workflows/maven-jib-release.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      image-repository: ${{ inputs.image-repository }}
+      java-version: ${{ inputs.java-version }}
+      tag: v${{ needs.release.outputs.release-version }}
+      sha: ${{ github.sha }}
+      verify: false
