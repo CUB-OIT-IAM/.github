@@ -215,6 +215,5 @@ jobs:
 
             Advance the complete Maven reactor to `${{ steps.snapshot.outputs.version }}`.
             Merge this PR before starting the next feature branch. This `chore:` change does not trigger another release.
-          add-paths: |
-            pom.xml
-            **/pom.xml
+          # Git glob pathspecs match root and nested POMs without requiring a module.
+          add-paths: ':(glob)**/pom.xml'
