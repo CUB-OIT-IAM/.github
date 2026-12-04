@@ -59,7 +59,7 @@ Use `cub-oit-iam/.github/.github/workflows/<file>@main` at job level:
 
 For CronJob deployment:
 
-- Pass `environment` (`dev`/`test`/`prod`), manual `image-tag`, and boolean `refresh-manifests`.
+- Pass `environment` (`dev`/`test`/`prod`), manual `image-tag`, and boolean `refresh-manifests`. Optional `manifest-ref` selects a branch/tag/SHA and automatically refreshes manifests: use `main` with image `v1.0.0` for a configuration-only deployment. Leave it empty to use the matching Git tag for release images. Expose it as a string `manifest_ref` in manual dispatch and map it to `manifest-ref`.
 - Provide Maven environment profiles plus `openshift`; follow the [JKube filename conventions](README.md#openshift-cronjob-deployment). Deployment/StatefulSet workloads are not supported.
 - Allow the repo in runner group `iam-openshift-deploy`; grant its runner ServiceAccount access in each target namespace.
 - Create GitHub environments, target-namespace application secrets, and the GHCR pull Secret. Set `external-secrets: false` if unused.
