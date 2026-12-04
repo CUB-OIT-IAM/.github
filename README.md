@@ -122,11 +122,12 @@ jobs:
       environment: ${{ inputs.environment || 'dev' }}
       image-tag: ${{ inputs.image_tag || '' }}
       refresh-manifests: ${{ inputs.refresh_manifests == true }}
+      manifest-ref: ${{ inputs.manifest_ref || '' }}
 ```
 
-The caller defines manual inputs named `environment` (dev/test/prod), `image_tag`, and `refresh_manifests`; the names are translated to reusable-workflow inputs in `with`. Feature-branch pushes verify and publish a SNAPSHOT image before deploying to dev. Manual dispatch resolves an existing image without rebuilding it. Prod requires `main` and a stable `vX.Y.Z` image tag. All deployments use immutable image digests. A push or explicit refresh regenerates manifests; an existing CronJob otherwise receives only image, image-pull Secret, and `APP_ENV` changes. A missing CronJob triggers initial manifest generation.
+The caller defines manual inputs named `environment` (dev/test/prod), `image_tag`, `refresh_manifests`, and optional string `manifest_ref`; the names are translated to reusable-workflow inputs in `with`. Feature-branch pushes verify and publish a SNAPSHOT image before deploying to dev. Manual dispatch resolves an existing image without rebuilding it. Prod requires `main` and a stable `vX.Y.Z` image tag. All deployments use immutable image digests. A push or explicit refresh regenerates manifests; an existing CronJob otherwise receives only image, image-pull Secret, and `APP_ENV` changes. A missing CronJob triggers initial manifest generation. Supply `manifest-ref` to select a manifest branch, tag, or SHA independently of the image; this also forces manifest regeneration, even when `refresh-manifests` is false. For example, `image-tag: v1.0.0` and `manifest-ref: main` apply current main manifests with the existing release image. Leave `manifest-ref` empty to preserve the default: stable image tags use their matching Git tag, and other images use the selected workflow ref. The override is only supported for manual deployments; production still requires dispatch from `main` with a stable release image.
 
-Optional inputs are `environment` (default `dev`), `image-tag` (empty), `refresh-manifests` (false), `java-version` (`21`), `runner-group` (`iam-openshift-deploy`), `image-pull-secret` (`ucb-iamadmin-imagepull`), and `external-secrets` (true). The deployment job uses the chosen GitHub environment and runs on the configured runner group with labels `self-hosted`, `linux`, and `openshift-deploy`. The calling repository must be allowed to use that group, and the runner ServiceAccount needs namespace-local deployment permissions. No runner registration PAT or OpenShift credential is passed through application workflows. Concurrency serializes deployments per target namespace within each calling repository; it does not coordinate separate repositories.
+Optional inputs are `environment` (default `dev`), `image-tag` (empty), `manifest-ref` (empty), `refresh-manifests` (false), `java-version` (`21`), `runner-group` (`iam-openshift-deploy`), `image-pull-secret` (`ucb-iamadmin-imagepull`), and `external-secrets` (true). The deployment job uses the chosen GitHub environment and runs on the configured runner group with labels `self-hosted`, `linux`, and `openshift-deploy`. The calling repository must be allowed to use that group, and the runner ServiceAccount needs namespace-local deployment permissions. No runner registration PAT or OpenShift credential is passed through application workflows. Concurrency serializes deployments per target namespace within each calling repository; it does not coordinate separate repositories.
 
 This workflow supports the established **CronJob** conventions, not Deployment/StatefulSet workloads. Applications must provide `dev`, `test`, and `prod` Maven profiles plus an `openshift` profile with JKube and accept `-Ddeploy.image`. The shared workflow supplies `-Djkube.namespace` from `namespace`. Generated resources must use these filenames under `target/classes/META-INF/jkube/openshift`:
 
@@ -142,3 +143,12 @@ The CronJob's application container must be first and named `<application-name>`
 Call `semantic-pr.yml` from a local `pull_request` workflow that includes `opened`, `edited`, `synchronize`, and `reopened`; grant `pull-requests: read`. It uses the caller's built-in `GITHUB_TOKEN` without extra secrets.
 
 Publish these workflow files together to this repository's `main` before updating consumers that reference `@main`; nested local workflow calls resolve from the same shared commit. The application retains only triggers and input values in its caller files. Confirm nested required check names and update branch protection after validation. Pin published SHAs if consumers should upgrade independently. `.github/actionlint.yaml` declares the organization's `openshift-deploy` runner label for local workflow linting.
+
+### Testing manifest source selection
+
+```bash
+python3 -m pip install -r tests/requirements.txt
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+The tests execute the workflow's Bash source-selection logic with mocked OpenShift commands; they do not access a cluster or publish images.
