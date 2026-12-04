@@ -103,6 +103,10 @@ This configuration creates Git tags, reports `version` through the release step'
 
 For manual release-image recovery, call `maven-jib-release.yml` from a local `workflow_dispatch` workflow with `tag`, `image-repository`, and `java-version`. Its optional `sha` checks the tagged commit; `verify` defaults to true and should remain enabled for manual recovery. Only the CI orchestration disables it after successful verification. The tag must point to a commit on `main`. The image workflow returns an `image` output containing its tag and digest. Configure the caller's `GITHUB_TOKEN` with `contents: read` and `packages: write`, and grant that repository access to its GHCR package.
 
+### OpenShift Deployment promotion
+
+Use [`openshift-deployment.yml`](.github/workflows/openshift-deployment.yml) to promote an existing GHCR image by digest to a named container and verify the rollout. An optional Kustomize overlay supports initial deployment and manifest updates. See the [caller example and prerequisites](USING-WORKFLOWS.md#deploy-an-existing-image-to-an-openshift-deployment).
+
 ### OpenShift CronJob deployment
 
 Keep branch-push and manual-dispatch events in the application workflow. A calling job supplies:

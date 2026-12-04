@@ -1,0 +1,223 @@
+name: OpenShift Deployment
+on:
+  workflow_call:
+    inputs:
+      image-repository:
+        description: GHCR image repository without a tag or digest.
+        type: string
+        required: true
+      image-tag:
+        description: Existing GHCR image tag to promote.
+        type: string
+        required: true
+      image-digest:
+        description: Optional expected sha256 digest for the tag.
+        type: string
+        default: ''
+      application-name:
+        description: Target Deployment name.
+        type: string
+        required: true
+      container-name:
+        description: Container to update. Defaults to the Deployment name.
+        type: string
+        default: ''
+      namespace:
+        description: Target OpenShift namespace.
+        type: string
+        required: true
+      environment:
+        description: GitHub environment for deployment approvals.
+        type: string
+        default: dev
+      kustomize-overlay:
+        description: Optional repository-relative overlay path for initial deployment or manifest refresh.
+        type: string
+        default: ''
+      runner-group:
+        description: Organization runner group with namespace-local OpenShift access.
+        type: string
+        default: iam-openshift-deploy
+    outputs:
+      image:
+        description: Immutable image deployed after successful rollout.
+        value: ${{ jobs.deploy.outputs.image }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openshift-${{ inputs.namespace }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+  IMAGE_TAG: ${{ inputs.image-tag }}
+  APPLICATION_NAME: ${{ inputs.application-name }}
+  CONTAINER_NAME: ${{ inputs.container-name || inputs.application-name }}
+  TARGET_NAMESPACE: ${{ inputs.namespace }}
+  DEPLOY_ENV: ${{ inputs.environment }}
+  KUSTOMIZE_OVERLAY: ${{ inputs.kustomize-overlay }}
+
+jobs:
+  resolve_image:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Validate deployment inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo 'Deployment requires a workflow_dispatch event.' >&2
+            exit 1
+          fi
+          case "$DEPLOY_ENV" in
+            dev|test|prod) ;;
+            *) echo 'environment must be dev, test, or prod.' >&2; exit 1 ;;
+          esac
+          if [[ ! "$IMAGE_REPOSITORY" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)+$ \
+              || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo 'Provide a lowercase GHCR repository and a valid existing image tag.' >&2
+            exit 1
+          fi
+          if [[ "$DEPLOY_ENV" == prod \
+              && ( "$GITHUB_REF" != refs/heads/main || ! "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then
+            echo 'Production requires dispatch from main and a stable vX.Y.Z image tag.' >&2
+            exit 1
+          fi
+          for resource_name in "$APPLICATION_NAME" "$CONTAINER_NAME" "$TARGET_NAMESPACE"; do
+            if [[ ! "$resource_name" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#resource_name} -gt 63 ]]; then
+              echo 'Deployment, container, and namespace must be DNS labels of at most 63 characters.' >&2
+              exit 1
+            fi
+          done
+          if [[ -n "$KUSTOMIZE_OVERLAY" && ! "$KUSTOMIZE_OVERLAY" =~ ^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)*$ ]]; then
+            echo 'kustomize-overlay must be a repository-relative directory.' >&2
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Resolve immutable image
+        id: image
+        shell: bash
+        env:
+          EXPECTED_DIGEST: ${{ inputs.image-digest }}
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "$IMAGE_REPOSITORY:$IMAGE_TAG" --format '{{.Manifest.Digest}}')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'GHCR did not return a valid SHA-256 image digest.' >&2
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_DIGEST" && "$EXPECTED_DIGEST" != "$digest" ]]; then
+            echo 'The GHCR tag no longer points to the expected digest.' >&2
+            exit 1
+          fi
+          printf 'image=%s@%s\n' "$IMAGE_REPOSITORY" "$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: resolve_image
+    runs-on:
+      group: ${{ inputs.runner-group }}
+      labels:
+        - self-hosted
+        - linux
+        - openshift-deploy
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    outputs:
+      image: ${{ steps.rollout.outputs.image }}
+    env:
+      IMAGE_REFERENCE: ${{ needs.resolve_image.outputs.image }}
+    steps:
+      - name: Check out application manifests
+        if: inputs.kustomize-overlay != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Apply Kustomize overlay
+        if: inputs.kustomize-overlay != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/token
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          workspace="$(realpath "$GITHUB_WORKSPACE")"
+          overlay="$(realpath "$workspace/$KUSTOMIZE_OVERLAY")"
+          if [[ "$overlay" != "$workspace/"* || ! -d "$overlay" ]]; then
+            echo 'The overlay must resolve to a directory inside the application checkout.' >&2
+            exit 1
+          fi
+
+          render_directory="$(mktemp -d "$workspace/.openshift-render.XXXXXX")"
+          trap 'rm -rf -- "$render_directory"' EXIT
+          cat > "$render_directory/kustomization.yaml" <<EOF
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - ../$KUSTOMIZE_OVERLAY
+          images:
+            - name: application-image
+              newName: $IMAGE_REPOSITORY
+              digest: ${IMAGE_REFERENCE##*@}
+          EOF
+          rendered="$render_directory/resources.yaml"
+          oc kustomize "$render_directory" > "$rendered"
+
+          # Check the selected container after admission before applying anything.
+          resource_format='{.kind}{" "}{.metadata.name}{" "}{range .spec.template.spec.containers[*]}{.name}{"="}{.image}{" "}{end}{"\n"}'
+          admitted="$(oc -n "$TARGET_NAMESPACE" apply --dry-run=server -f "$rendered" -o "jsonpath=$resource_format")"
+          matching_deployments=0
+          while read -r kind name containers; do
+            if [[ "$kind" == Deployment && "$name" == "$APPLICATION_NAME" ]]; then
+              if [[ " $containers " != *" $CONTAINER_NAME=$IMAGE_REFERENCE "* ]]; then
+                echo 'The named Deployment container must use the application-image placeholder.' >&2
+                exit 1
+              fi
+              matching_deployments=$((matching_deployments + 1))
+            fi
+          done <<< "$admitted"
+          if [[ "$matching_deployments" -ne 1 ]]; then
+            echo 'The overlay must render exactly one Deployment with the requested name.' >&2
+            exit 1
+          fi
+          oc -n "$TARGET_NAMESPACE" apply -f "$rendered"
+
+      - name: Promote existing Deployment image
+        if: inputs.kustomize-overlay == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/token
+          test -r /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          oc -n "$TARGET_NAMESPACE" set image "deployment/$APPLICATION_NAME" "$CONTAINER_NAME=$IMAGE_REFERENCE"
+
+      - name: Verify Deployment rollout
+        id: rollout
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset KUBECONFIG
+          oc -n "$TARGET_NAMESPACE" rollout status "deployment/$APPLICATION_NAME" --timeout=5m
+          image_path="{.spec.template.spec.containers[?(@.name==\"$CONTAINER_NAME\")].image}"
+          actual_image="$(oc -n "$TARGET_NAMESPACE" get "deployment/$APPLICATION_NAME" -o "jsonpath=$image_path")"
+          if [[ "$actual_image" != "$IMAGE_REFERENCE" ]]; then
+            printf 'Expected %s in %s/%s, found %s\n' "$IMAGE_REFERENCE" "$APPLICATION_NAME" "$CONTAINER_NAME" "$actual_image" >&2
+            exit 1
+          fi
+          printf 'image=%s\n' "$actual_image" >> "$GITHUB_OUTPUT"
+          printf 'Rolled out %s to %s/%s\n' "$actual_image" "$TARGET_NAMESPACE" "$APPLICATION_NAME"
